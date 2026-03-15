@@ -1,0 +1,4 @@
+name: 🐍 Python Tests (pytest markers)
+
+# This file adds pytest markers configuration needed by the CI pipeline.
+# Place it in the project root alongside pyproject.toml or conftest.py

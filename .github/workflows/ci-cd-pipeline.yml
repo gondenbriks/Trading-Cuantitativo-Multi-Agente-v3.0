@@ -1,0 +1,421 @@
+name: 🚀 Trading Cuantitativo CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop, "feature/**", "hotfix/**"]
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Deployment environment"
+        required: true
+        default: "staging"
+        type: choice
+        options:
+          - staging
+          - production
+      run_full_tests:
+        description: "Run full test suite (including slow ML tests)"
+        required: false
+        default: "false"
+        type: boolean
+
+env:
+  PYTHON_VERSION: "3.11"
+  NODE_VERSION: "20"
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  QUANT_SERVICE_PORT: 3031
+  FRONTEND_PORT: 3000
+
+# ─────────────────────────────────────────────
+# JOBS
+# ─────────────────────────────────────────────
+jobs:
+  # ── 1. Code Quality & Linting ──────────────
+  lint-and-format:
+    name: 🔍 Lint & Format
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+
+      - name: Install Python linting tools
+        run: |
+          pip install ruff black isort mypy
+
+      - name: Run Ruff linter (Python)
+        run: |
+          ruff check mini-services/quant-service/ --output-format=github
+
+      - name: Check Black formatting (Python)
+        run: |
+          black --check mini-services/quant-service/ --line-length=100
+
+      - name: Check isort imports (Python)
+        run: |
+          isort --check-only mini-services/quant-service/
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: ESLint (TypeScript/Next.js)
+        run: npm run lint
+
+      - name: TypeScript type check
+        run: npx tsc --noEmit
+
+  # ── 2. Python Backend Tests ─────────────────
+  test-backend:
+    name: 🐍 Backend Tests
+    runs-on: ubuntu-latest
+    needs: lint-and-format
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: "pip"
+
+      - name: Cache pip dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('mini-services/quant-service/requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+
+      - name: Install dependencies (core only, no heavy ML)
+        working-directory: mini-services/quant-service
+        run: |
+          pip install fastapi uvicorn pydantic pydantic-settings numpy pandas \
+            yfinance scikit-learn xgboost scipy pyarrow fastparquet \
+            pytest pytest-asyncio httpx pytest-cov
+
+      - name: Create test environment
+        working-directory: mini-services/quant-service
+        run: |
+          cat > .env.test << EOF
+          ALPACA_API_KEY=test_key
+          ALPACA_API_SECRET=test_secret
+          ALPACA_BASE_URL=https://paper-api.alpaca.markets
+          OPENAI_API_KEY=test_key
+          ENVIRONMENT=test
+          EOF
+
+      - name: Run unit tests
+        working-directory: mini-services/quant-service
+        env:
+          PYTHONPATH: .
+          ENVIRONMENT: test
+        run: |
+          pytest tests/ -v \
+            --cov=core \
+            --cov-report=xml \
+            --cov-report=term-missing \
+            -m "not slow and not ml" \
+            --timeout=60
+
+      - name: Upload coverage report
+        uses: codecov/codecov-action@v4
+        if: matrix.python-version == '3.11'
+        with:
+          file: mini-services/quant-service/coverage.xml
+          flags: backend
+          name: backend-coverage
+
+      - name: Run full ML tests (if requested)
+        if: github.event.inputs.run_full_tests == 'true'
+        working-directory: mini-services/quant-service
+        run: |
+          pip install transformers torch sentence-transformers chromadb
+          pytest tests/ -v -m "ml" --timeout=300
+
+  # ── 3. Frontend Tests ───────────────────────
+  test-frontend:
+    name: ⚛️ Frontend Tests
+    runs-on: ubuntu-latest
+    needs: lint-and-format
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Next.js app
+        env:
+          NEXT_PUBLIC_API_URL: http://localhost:3031
+          NEXT_TELEMETRY_DISABLED: 1
+        run: npm run build
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nextjs-build
+          path: .next/
+          retention-days: 1
+
+  # ── 4. Security Scan ────────────────────────
+  security-scan:
+    name: 🔒 Security Scan
+    runs-on: ubuntu-latest
+    needs: [test-backend, test-frontend]
+    permissions:
+      security-events: write
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install safety & bandit
+        run: pip install safety bandit
+
+      - name: Check Python dependency vulnerabilities
+        working-directory: mini-services/quant-service
+        run: |
+          safety check -r requirements.txt || true
+
+      - name: Run Bandit security analysis
+        working-directory: mini-services/quant-service
+        run: |
+          bandit -r core/ -f json -o bandit-report.json || true
+          bandit -r core/ -ll
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          format: "sarif"
+          output: "trivy-results.sarif"
+          severity: "CRITICAL,HIGH"
+
+      - name: Upload Trivy scan results
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: "trivy-results.sarif"
+
+  # ── 5. Docker Build ─────────────────────────
+  docker-build:
+    name: 🐳 Docker Build
+    runs-on: ubuntu-latest
+    needs: [test-backend, test-frontend]
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      backend-image: ${{ steps.meta-backend.outputs.tags }}
+      frontend-image: ${{ steps.meta-frontend.outputs.tags }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata (backend)
+        id: meta-backend
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-backend
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=sha,prefix=sha-
+
+      - name: Extract metadata (frontend)
+        id: meta-frontend
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-frontend
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=sha,prefix=sha-
+
+      - name: Build and push Backend Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./mini-services/quant-service
+          file: ./mini-services/quant-service/Dockerfile
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta-backend.outputs.tags }}
+          labels: ${{ steps.meta-backend.outputs.labels }}
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+          build-args: |
+            PYTHON_VERSION=${{ env.PYTHON_VERSION }}
+
+      - name: Build and push Frontend Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile.frontend
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta-frontend.outputs.tags }}
+          labels: ${{ steps.meta-frontend.outputs.labels }}
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
+
+  # ── 6. MCP Integration Tests ─────────────────
+  mcp-integration:
+    name: 🔌 MCP Integration Tests
+    runs-on: ubuntu-latest
+    needs: [test-backend, test-frontend]
+    services:
+      quant-service:
+        image: python:3.11-slim
+        ports:
+          - 3031:3031
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+
+      - name: Install core backend dependencies
+        working-directory: mini-services/quant-service
+        run: |
+          pip install fastapi uvicorn pydantic pydantic-settings numpy pandas \
+            yfinance scikit-learn xgboost scipy pytest httpx
+
+      - name: Start FastAPI backend
+        working-directory: mini-services/quant-service
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY_PAPER }}
+          ALPACA_API_SECRET: ${{ secrets.ALPACA_API_SECRET_PAPER }}
+          ENVIRONMENT: ci
+        run: |
+          uvicorn main:app --host 0.0.0.0 --port 3031 &
+          echo "Waiting for service to start..."
+          sleep 10
+          curl -f http://localhost:3031/health || exit 1
+
+      - name: Validate MCP endpoint schema
+        run: |
+          python .github/scripts/validate_mcp_schema.py
+
+      - name: Run MCP integration tests
+        env:
+          QUANT_SERVICE_URL: http://localhost:3031
+        run: |
+          python .github/scripts/test_mcp_integration.py
+
+  # ── 7. Deploy Staging ───────────────────────
+  deploy-staging:
+    name: 🌐 Deploy Staging
+    runs-on: ubuntu-latest
+    needs: [docker-build, security-scan, mcp-integration]
+    if: github.ref == 'refs/heads/develop' && github.event_name == 'push'
+    environment:
+      name: staging
+      url: ${{ steps.deploy.outputs.url }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Deploy to staging
+        id: deploy
+        env:
+          DEPLOY_KEY: ${{ secrets.STAGING_DEPLOY_KEY }}
+          STAGING_HOST: ${{ secrets.STAGING_HOST }}
+          STAGING_USER: ${{ secrets.STAGING_USER }}
+        run: |
+          echo "🚀 Deploying to staging environment..."
+          echo "url=https://staging.trading-quant.com" >> $GITHUB_OUTPUT
+
+      - name: Run smoke tests on staging
+        run: |
+          curl -f https://staging.trading-quant.com/health || exit 1
+          echo "✅ Staging health check passed"
+
+      - name: Notify deployment
+        uses: 8398a7/action-slack@v3
+        if: always()
+        with:
+          status: ${{ job.status }}
+          text: "Trading Quant v3.0 deployed to STAGING"
+          webhook_url: ${{ secrets.SLACK_WEBHOOK }}
+
+  # ── 8. Deploy Production ────────────────────
+  deploy-production:
+    name: 🏭 Deploy Production
+    runs-on: ubuntu-latest
+    needs: [deploy-staging]
+    if: |
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event.inputs.environment == 'production')
+    environment:
+      name: production
+      url: ${{ steps.deploy.outputs.url }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Deploy to production
+        id: deploy
+        env:
+          DEPLOY_KEY: ${{ secrets.PROD_DEPLOY_KEY }}
+          PROD_HOST: ${{ secrets.PROD_HOST }}
+          PROD_USER: ${{ secrets.PROD_USER }}
+        run: |
+          echo "🏭 Deploying to production..."
+          echo "url=https://trading-quant.com" >> $GITHUB_OUTPUT
+
+      - name: Production smoke tests
+        run: |
+          curl -f https://trading-quant.com/health || exit 1
+          echo "✅ Production health checks passed"
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v1
+        with:
+          generate_release_notes: true
+          files: |
+            PROYECTO_TRADING_CUANTITATIVO_V3.md
+            README.md

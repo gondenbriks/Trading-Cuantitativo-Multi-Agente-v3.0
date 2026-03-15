@@ -1,0 +1,45 @@
+{
+  "mcpServers": {
+    "trading-quant-backend": {
+      "command": "python",
+      "args": [
+        "-m",
+        "uvicorn",
+        "main:app",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "3031"
+      ],
+      "cwd": "mini-services/quant-service",
+      "env": {
+        "ENVIRONMENT": "development",
+        "PYTHONPATH": ".",
+        "ALPACA_API_KEY": "${ALPACA_API_KEY}",
+        "ALPACA_API_SECRET": "${ALPACA_API_SECRET}",
+        "OPENAI_API_KEY": "${OPENAI_API_KEY}"
+      },
+      "description": "Trading Cuantitativo Multi-Agente v3.0 — FastAPI backend con FinBERT, RAG, Whisper y Alpaca",
+      "version": "3.0.0"
+    }
+  },
+  "metadata": {
+    "project": "Trading-Cuantitativo-Multi-Agente-v3.0",
+    "description": "Sistema completo de trading cuantitativo con ML, FinBERT, RAG, Whisper y Alpaca",
+    "version": "3.0.0",
+    "tech_stack": {
+      "backend": "FastAPI + Python 3.11",
+      "frontend": "Next.js 16 + React 19 + TypeScript",
+      "ml": ["FinBERT", "Whisper", "XGBoost", "NSGA-II"],
+      "data": ["ChromaDB", "yfinance", "pandas-ta"],
+      "trading": "Alpaca Markets API"
+    },
+    "endpoints": {
+      "backend": "http://localhost:3031",
+      "frontend": "http://localhost:3000",
+      "docs": "http://localhost:3031/docs",
+      "openapi": "http://localhost:3031/openapi.json"
+    },
+    "note": "This file is auto-updated by CI/CD when the API schema changes. See .github/workflows/mcp-sync.yml"
+  }
+}
